@@ -1,10 +1,21 @@
 ﻿const WebSocket = require('ws');
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { v4: uuidv4 } = require('uuid');
 
-const WS_PORT = 54322;
+function uuidv4() {
+    if (typeof crypto.randomUUID === 'function') {
+        return crypto.randomUUID();
+    }
+    const b = crypto.randomBytes(16);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const h = b.toString('hex');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+const WS_PORT = Number(process.env.BOTTRAU_WS_PORT) || 54327;
 const MC_SERVER_HOST = '171.244.52.181';
 const MC_SERVER_PORT = 54321;
 const SESSION_DIR = path.join(process.env.USERPROFILE || process.env.HOME, 'Desktop', 'session_new');
@@ -417,7 +428,7 @@ const WS_MAX_RETRY = 5;
 const WS_RETRY_DELAY_MS = 2000;
 
 function startWsServer() {
-    const server = new WebSocket.Server({ port: WS_PORT });
+    const server = new WebSocket.Server({ host: '127.0.0.1', port: WS_PORT });
 
     server.on('listening', () => {
         wsRetryCount = 0;

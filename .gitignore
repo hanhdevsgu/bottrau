@@ -2,3 +2,5 @@ node_modules/
 __pycache__/
 *.pyc
 _running_state.json
+server_debug.txt
+

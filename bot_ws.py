@@ -15,7 +15,8 @@ import re
 import queue
 from collections import deque
 
-WS_URL = "ws://localhost:54322"
+WS_PORT = int(os.environ.get("BOTTRAU_WS_PORT", "54327"))
+WS_URL = f"ws://127.0.0.1:{WS_PORT}"
 MC_SERVER_HOST = '171.244.52.181'
 MC_SERVER_PORT = 54321
 
@@ -171,10 +172,12 @@ def kill_node_server_processes():
     if sys.platform != 'win32':
         return
     try:
-
+        base_dir = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
+        escaped_dir = base_dir.replace("'", "''")
         ps_cmd = (
+            f"$dir = '{escaped_dir}'; "
             "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
-            "Where-Object { $_.CommandLine -like '*server.js*' -or $_.CommandLine -like '*worker.js*' } | "
+            "Where-Object { $_.CommandLine -like \"*$dir*\" -and ($_.CommandLine -like '*server.js*' -or $_.CommandLine -like '*worker.js*') } | "
             "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
         )
         subprocess.run(
@@ -548,9 +551,25 @@ class BotManager:
         except Exception as e:
             print(f"Lỗi parse message: {e}")
 
+    def _read_server_debug_tail(self, max_lines=4):
+        try:
+            base_dir = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
+            dbg_path = os.path.join(base_dir, 'server_debug.txt')
+            if not os.path.isfile(dbg_path):
+                return ''
+            with open(dbg_path, 'r', encoding='utf-8', errors='replace') as f:
+                lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+            return ' | '.join(lines[-max_lines:])
+        except Exception:
+            return ''
+
     def on_ws_close(self, ws, close_status_code, close_msg):
         self.connected = False
-        self.add_chat("🔴 Mất kết nối core server!", '#ef4444')
+        tail = self._read_server_debug_tail(2)
+        if tail:
+            self.add_chat(f"🔴 Mất kết nối core server (port {WS_PORT})! Chi tiết: {tail}", '#ef4444')
+        else:
+            self.add_chat(f"🔴 Mất kết nối core server (port {WS_PORT})!", '#ef4444')
         self.root.after(5000, self.connect_ws)
 
     def on_ws_error(self, ws, error):

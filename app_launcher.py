@@ -3,6 +3,7 @@ from ctypes import wintypes
 import os
 import runpy
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -163,26 +164,76 @@ def main():
         )
         sys.exit(1)
 
+    ws_port = int(os.environ.get("BOTTRAU_WS_PORT", "54327"))
+    debug_log_path = os.path.join(base_dir, "server_debug.txt")
+
     job = _create_kill_on_close_job()
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     node_proc = None
+    log_fh = None
 
     try:
+        log_fh = open(debug_log_path, "wb")
         node_proc = subprocess.Popen(
             [node_exe, server_path],
             cwd=base_dir,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
             creationflags=creationflags,
         )
         _assign_pid_to_job(job, node_proc.pid)
     except Exception as exc:
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
         _show_error(f"Khong khoi dong duoc 'node server.js':\n{exc}")
         sys.exit(1)
 
-    # Cho server.js mo cong WebSocket 54322 truoc khi mo GUI
-    time.sleep(0.8)
+    # Doi server.js mo cong WebSocket (toi da 4s) va phat hien som neu server.js crash
+    deadline = time.monotonic() + 4.0
+    port_ready = False
+    while time.monotonic() < deadline:
+        rc = node_proc.poll()
+        if rc is not None:
+            try:
+                log_fh.flush()
+                log_fh.close()
+            except Exception:
+                pass
+            log_fh = None
+            err_tail = ""
+            try:
+                with open(debug_log_path, "r", encoding="utf-8", errors="replace") as rf:
+                    err_tail = rf.read().strip()[-1200:]
+            except Exception:
+                pass
+
+            if "Cannot find module" in err_tail:
+                hint = (
+                    "Thieu thu vien Node.js (node_modules)!\n"
+                    "Hay mo CMD trong thu muc nay va chay: npm install\n\n"
+                    f"Chi tiet loi:\n{err_tail}"
+                )
+            else:
+                hint = (
+                    f"Core server (node server.js) da thoat som (ma loi {rc}).\n"
+                    f"Xem them file server_debug.txt.\n\n{err_tail}"
+                )
+            _show_error(hint)
+            sys.exit(1)
+
+        try:
+            with socket.create_connection(("127.0.0.1", ws_port), timeout=0.15):
+                port_ready = True
+                break
+        except OSError:
+            time.sleep(0.1)
+
+    if not port_ready:
+        time.sleep(0.3)
 
     try:
         if base_dir not in sys.path:
@@ -203,6 +254,11 @@ def main():
                     node_proc.kill()
                 except Exception:
                     pass
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
         if job and sys.platform == "win32":
             try:
                 ctypes.windll.kernel32.CloseHandle(job)
