@@ -1757,10 +1757,10 @@ class BotManager:
         body = tk.Frame(dialog, bg=self._SETTINGS_BG)
         body.pack(fill='both', expand=True, padx=12, pady=10)
 
-        cmd_sec = self._settings_section(body, "⚡", "Lệnh tự động sau thời gian chờ")
+        cmd_sec = self._settings_section(body, "⚡", "Lệnh lặp vô hạn theo chu kỳ")
         enabled_var = tk.BooleanVar(value=bool(bot.auto_cmd_enabled))
 
-        tk.Label(cmd_sec, text="Nhập lệnh + số giây chờ (vd: /home 10):",
+        tk.Label(cmd_sec, text="Nhập lệnh + chu kỳ giây lặp lại (vd: /home 10 hoặc /home 1 8):",
                  font=("Segoe UI", 8), fg=self._SETTINGS_LABEL_FG,
                  bg=self._SETTINGS_CARD_BG).pack(anchor='w', pady=(4, 2))
 
@@ -1788,14 +1788,14 @@ class BotManager:
             lines = []
             for idx, (c, d_ms) in enumerate(steps[:5], start=1):
                 if d_ms == 0:
-                    lines.append(f"{idx}) Gửi ngay: {c}")
+                    lines.append(f"{idx}) Lặp mỗi 1s (mặc định) → gửi: {c}")
                 elif d_ms % 1000 == 0:
-                    lines.append(f"{idx}) Sau {d_ms // 1000}s → gửi: {c}")
+                    lines.append(f"{idx}) Lặp mỗi {d_ms // 1000}s → gửi: {c}")
                 else:
-                    lines.append(f"{idx}) Sau {d_ms / 1000:.1f}s → gửi: {c}")
+                    lines.append(f"{idx}) Lặp mỗi {d_ms / 1000:.1f}s → gửi: {c}")
             if len(steps) > 5:
                 lines.append(f"... (+{len(steps) - 5} lệnh nữa)")
-            preview_label.config(text="📋 Xem trước:\n" + "\n".join(lines), fg='#38bdf8')
+            preview_label.config(text="📋 Xem trước (lặp vô hạn):\n" + "\n".join(lines), fg='#38bdf8')
 
         def apply_fields_state():
             is_on = enabled_var.get()
@@ -1823,7 +1823,7 @@ class BotManager:
 
         self._settings_hint(
             cmd_sec,
-            'Ví dụ: "/home 10" → 10 giây sau tự chạy /home. Nhiều lệnh viết mỗi dòng 1 lệnh (vd: "/home 1 10").'
+            'Ví dụ: "/home 1 8" → lặp vô hạn, cứ mỗi 8 giây tự gửi /home 1. Nhiều lệnh viết mỗi dòng 1 lệnh.'
         )
         self._settings_hint(
             cmd_sec,

@@ -1041,30 +1041,47 @@ class BotInstance {
         const myToken = ++this._auto_cmd_token;
         const myEpoch = this._conn_epoch;
 
-        for (const step of steps) {
-            if (this._auto_cmd_token !== myToken || this._conn_epoch !== myEpoch) return;
+        const totalCycleDelayMs = steps.reduce((sum, s) => sum + (s.delayMs || 0), 0);
+        const minLoopGuardMs = totalCycleDelayMs > 0 ? 0 : 1000;
+
+        this.log(
+            `⚡ [Command]${triggerReason ? ` (${triggerReason})` : ''} Bắt đầu lặp vô hạn (${steps.length} lệnh${minLoopGuardMs > 0 ? ', không ghi delay → mặc định 1s/vòng' : ''})`,
+            '#4a9eff'
+        );
+
+        let cycle = 0;
+        while (this._auto_cmd_token === myToken && this._conn_epoch === myEpoch) {
             if (!this.auto_cmd_enabled || !this.running || !this.bot || !this.joined_server || this.is_dead || this._emergency_stopping) return;
+            cycle++;
 
-            if (step.delayMs > 0) {
-                const secTxt = step.delayMs % 1000 === 0
-                    ? `${step.delayMs / 1000}s`
-                    : `${(step.delayMs / 1000).toFixed(1)}s`;
-                this.log(`⚡ [Command]${triggerReason ? ` (${triggerReason})` : ''} Đợi ${secTxt} rồi gửi: "${step.cmd}"`, '#4a9eff');
-                await this._sleepAutoCommand(step.delayMs, myToken, myEpoch);
-            }
+            for (const step of steps) {
+                if (this._auto_cmd_token !== myToken || this._conn_epoch !== myEpoch) return;
+                if (!this.auto_cmd_enabled || !this.running || !this.bot || !this.joined_server || this.is_dead || this._emergency_stopping) return;
 
-            if (this._auto_cmd_token !== myToken || this._conn_epoch !== myEpoch) return;
-            if (!this.auto_cmd_enabled || !this.running || !this.bot || !this.joined_server || this.is_dead || this.bot.isAlive === false || this._emergency_stopping) return;
-            if (this.findCompassSlot() !== -1) {
-                this.log('⚠️ [Command] Phát hiện compass (đã về lobby) - huỷ gửi lệnh.', '#f5c842');
-                return;
-            }
+                const waitMs = step.delayMs > 0 ? step.delayMs : minLoopGuardMs;
+                if (waitMs > 0) {
+                    if (cycle === 1) {
+                        const secTxt = waitMs % 1000 === 0
+                            ? `${waitMs / 1000}s`
+                            : `${(waitMs / 1000).toFixed(1)}s`;
+                        this.log(`⚡ [Command] Đợi ${secTxt} rồi gửi: "${step.cmd}" (lặp vô hạn)`, '#4a9eff');
+                    }
+                    await this._sleepAutoCommand(waitMs, myToken, myEpoch);
+                }
 
-            try {
-                this.chat(step.cmd);
-                this.log(`⚡ [Command] Đã gửi: "${step.cmd}"`, '#2ecc71');
-            } catch (e) {
-                this.log(`❌ [Command] Lỗi gửi "${step.cmd}": ${e && e.message ? e.message : e}`, '#ff4d6d');
+                if (this._auto_cmd_token !== myToken || this._conn_epoch !== myEpoch) return;
+                if (!this.auto_cmd_enabled || !this.running || !this.bot || !this.joined_server || this.is_dead || this.bot.isAlive === false || this._emergency_stopping) return;
+                if (this.findCompassSlot() !== -1) {
+                    this.log('⚠️ [Command] Phát hiện compass (đã về lobby) - tạm dừng vòng lặp lệnh.', '#f5c842');
+                    return;
+                }
+
+                try {
+                    this.chat(step.cmd);
+                    this.log(`⚡ [Command] Đã gửi (#${cycle}): "${step.cmd}"`, '#2ecc71');
+                } catch (e) {
+                    this.log(`❌ [Command] Lỗi gửi "${step.cmd}": ${e && e.message ? e.message : e}`, '#ff4d6d');
+                }
             }
         }
     }
@@ -1181,6 +1198,9 @@ class BotInstance {
             }
             if (this.joined_server && this.auto_eat_meat) {
                 this.startAutoEatLoop();
+            }
+            if (this.joined_server && this.auto_cmd_enabled) {
+                this.startAutoCommandSequence('sau khi hồi sinh').catch(() => {});
             }
         }
 
@@ -2420,6 +2440,9 @@ class BotInstance {
                         }
                         if (this.joined_server && this.auto_eat_meat) {
                             this.startAutoEatLoop();
+                        }
+                        if (this.joined_server && this.auto_cmd_enabled) {
+                            this.startAutoCommandSequence('sau khi hồi sinh').catch(() => {});
                         }
                     }
                     this._no_compass_ticks = 0;
