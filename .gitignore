@@ -1,0 +1,4 @@
+node_modules/
+__pycache__/
+*.pyc
+_running_state.json
