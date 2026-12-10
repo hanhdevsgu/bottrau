@@ -117,6 +117,7 @@ const DEFAULT_BOT_SETTINGS = {
     low_hp_threshold: 6,
 
     auto_eat_meat: true,
+    auto_walk_enabled: false,
 };
 
 function normalizeSettings(settings = {}) {
@@ -469,7 +470,7 @@ function startWsServer() {
                     move_delta_x, move_delta_y, move_delta_z,
                     auto_cmd_enabled, auto_cmd_text,
                     low_hp_stop_enabled, low_hp_threshold,
-                    auto_eat_meat,
+                    auto_eat_meat, auto_walk_enabled,
                     take, x, y, z, box, gui_no, area, settings: box_settings
                 } = data;
 
@@ -484,7 +485,7 @@ function startWsServer() {
                                     move_delta_x, move_delta_y, move_delta_z,
                                     auto_cmd_enabled, auto_cmd_text,
                                     low_hp_stop_enabled, low_hp_threshold,
-                                    auto_eat_meat
+                                    auto_eat_meat, auto_walk_enabled
                                 }
                             });
                         }
@@ -634,7 +635,8 @@ function startWsServer() {
                                 auto_cmd_text,
                                 low_hp_stop_enabled,
                                 low_hp_threshold,
-                                auto_eat_meat
+                                auto_eat_meat,
+                                auto_walk_enabled
                             };
                             sendBotCommand(username, 'update_settings', newSettings);
 

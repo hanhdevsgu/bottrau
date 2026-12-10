@@ -218,6 +218,7 @@ class BotInstanceLocal:
         self.low_hp_threshold = 6
 
         self.auto_eat_meat = True
+        self.auto_walk_enabled = False
 
         self.health = None
         self.food = None
@@ -245,7 +246,8 @@ class BotInstanceLocal:
                 auto_cmd_text=self.auto_cmd_text,
                 low_hp_stop_enabled=self.low_hp_stop_enabled,
                 low_hp_threshold=self.low_hp_threshold,
-                auto_eat_meat=self.auto_eat_meat
+                auto_eat_meat=self.auto_eat_meat,
+                auto_walk_enabled=self.auto_walk_enabled
             )
             self.manager.add_chat(f"🚀 Đã gửi lệnh start {self.username}", '#22c55e')
 
@@ -703,6 +705,18 @@ class BotManager:
                         bg='#7c5cff', activebackground='#6a4ce0'
                     )
 
+            if hasattr(self, 'btn_auto_walk'):
+                if bot.auto_walk_enabled:
+                    self.btn_auto_walk.config(
+                        text="🚶 AUTO ĐI\nBẬT",
+                        bg='#22c55e', activebackground='#16a34a'
+                    )
+                else:
+                    self.btn_auto_walk.config(
+                        text="🚶 AUTO ĐI\nTẮT",
+                        bg='#7c5cff', activebackground='#6a4ce0'
+                    )
+
             if hasattr(self, 'btn_respawn'):
                 if bot.is_dead:
                     self.btn_respawn.config(
@@ -765,6 +779,7 @@ class BotManager:
                     'low_hp_stop_enabled': bot.low_hp_stop_enabled,
                     'low_hp_threshold': bot.low_hp_threshold,
                     'auto_eat_meat': bot.auto_eat_meat,
+                    'auto_walk_enabled': bot.auto_walk_enabled,
                 })
             with open(self.accounts_file, 'w', encoding='utf-8') as f:
                 json.dump(accounts, f, indent=2, ensure_ascii=False)
@@ -1112,14 +1127,18 @@ class BotManager:
                                       relief='flat', bd=0, height=2, justify='center', cursor='hand2',
                                       activebackground='#16a34a', activeforeground='#fff',
                                       command=self.toggle_auto_eat)
-        self.btn_auto_eat.grid(row=1, column=0, padx=(0, 2), sticky='ew')
+        self.btn_auto_eat.grid(row=1, column=0, padx=(0, 2), pady=(0, 4), sticky='ew')
+
+        self.btn_auto_walk = tk.Button(toggle_row, text="🚶 AUTO ĐI\nTẮT",
+                                       command=self.toggle_auto_walk, **TOGGLE_BTN)
+        self.btn_auto_walk.grid(row=1, column=1, padx=(2, 0), pady=(0, 4), sticky='ew')
 
         self.btn_respawn = tk.Button(toggle_row, text="🔄 RESPAWN",
                             font=("Segoe UI", 8, "bold"), bg='#ef4444', fg='#fff',
                             relief='flat', bd=0, height=2, justify='center', cursor='hand2',
                             activebackground='#dc2626', activeforeground='#fff',
                             command=self.respawn_bot)
-        self.btn_respawn.grid(row=1, column=1, padx=(2, 0), sticky='ew')
+        self.btn_respawn.grid(row=2, column=0, columnspan=2, sticky='ew')
 
         self.vitals_label = tk.Label(right_inner, text="❤️ Chưa chọn bot",
                                      font=("Segoe UI", 8, "bold"), fg='#94a3b8', bg='#111827')
@@ -1331,6 +1350,7 @@ class BotManager:
                             except (TypeError, ValueError):
                                 pass
                             bot.auto_eat_meat = bool(acc.get('auto_eat_meat', bot.auto_eat_meat))
+                            bot.auto_walk_enabled = bool(acc.get('auto_walk_enabled', bot.auto_walk_enabled))
                             self.bots[username] = bot
                             self.bot_running[username] = False
         self.update_bot_list()
@@ -1724,6 +1744,21 @@ class BotManager:
         self.add_chat(
             f"🥩 [{bot.username}] Auto Ăn thịt (36 ô): {'BẬT' if bot.auto_eat_meat else 'TẮT'}",
             '#22c55e' if bot.auto_eat_meat else '#fbbf24'
+        )
+
+    def toggle_auto_walk(self):
+        bot = self.get_selected_bot()
+        if not bot:
+            messagebox.showwarning("Cảnh báo", "Chọn bot trước!")
+            return
+        bot.auto_walk_enabled = not bot.auto_walk_enabled
+        self.save_accounts()
+        self.update_ui_status(bot)
+        if self.connected:
+            self.send_command('update_settings', username=bot.username, auto_walk_enabled=bot.auto_walk_enabled)
+        self.add_chat(
+            f"🚶 [{bot.username}] Auto Đi hướng thoáng (giữ đầy thanh thịt): {'BẬT' if bot.auto_walk_enabled else 'TẮT'}",
+            '#22c55e' if bot.auto_walk_enabled else '#fbbf24'
         )
 
     def open_auto_cmd_dialog(self, name=None):

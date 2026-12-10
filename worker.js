@@ -177,6 +177,133 @@ function shouldTriggerLowHpEmergency({
     return false;
 }
 
+// Hệ toạ độ góc nhìn Mineflayer 1.12.2: Y-up, yaw & pitch tính bằng radian, pitch trong [-PI/2, PI/2]
+function normalizeAngleRad(angle) {
+    if (!Number.isFinite(angle)) return 0;
+    let a = angle;
+    while (a <= -Math.PI) a += 2 * Math.PI;
+    while (a > Math.PI) a -= 2 * Math.PI;
+    return a;
+}
+
+function shortestAngleDeltaRad(fromRad, toRad) {
+    return normalizeAngleRad(toRad - fromRad);
+}
+
+function clampPitchRad(pitchRad) {
+    if (!Number.isFinite(pitchRad)) return 0;
+    const lim = Math.PI / 2 - 0.001;
+    return Math.max(-lim, Math.min(lim, pitchRad));
+}
+
+function computeSmoothLookSteps(fromYaw, fromPitch, toYaw, toPitch, maxStepRad = 0.16) {
+    const startYaw = Number.isFinite(fromYaw) ? fromYaw : 0;
+    const startPitch = clampPitchRad(fromPitch);
+    const targetPitch = clampPitchRad(toPitch);
+    const dyaw = shortestAngleDeltaRad(startYaw, Number.isFinite(toYaw) ? toYaw : 0);
+    const dpitch = targetPitch - startPitch;
+    const totalAngle = Math.hypot(dyaw, dpitch);
+
+    if (totalAngle < 0.015) return [];
+
+    const stepLimit = (Number.isFinite(maxStepRad) && maxStepRad > 0.01) ? maxStepRad : 0.16;
+    const numSteps = Math.max(2, Math.min(14, Math.ceil(totalAngle / stepLimit)));
+    const out = [];
+    for (let i = 1; i <= numSteps; i++) {
+        const t = i / numSteps;
+        // Smoothstep ease-in-out giúp chuyển động xoay chuột mượt tự nhiên như người chơi
+        const ease = t * t * (3 - 2 * t);
+        out.push({
+            yaw: normalizeAngleRad(startYaw + dyaw * ease),
+            pitch: clampPitchRad(startPitch + dpitch * ease),
+        });
+    }
+    return out;
+}
+
+function faceVectorToDirection(v) {
+    if (!v) return 1;
+    if (v.y < 0) return 0;
+    if (v.y > 0) return 1;
+    if (v.z < 0) return 2;
+    if (v.z > 0) return 3;
+    if (v.x < 0) return 4;
+    if (v.x > 0) return 5;
+    return 1;
+}
+
+const CARDINAL_DIRS = Object.freeze([
+    { name: 'North(-Z)', dx: 0, dz: -1, yawRad: 0 },
+    { name: 'South(+Z)', dx: 0, dz: 1, yawRad: Math.PI },
+    { name: 'West(-X)', dx: -1, dz: 0, yawRad: Math.PI / 2 },
+    { name: 'East(+X)', dx: 1, dz: 0, yawRad: -Math.PI / 2 },
+]);
+
+const HAZARD_BLOCK_NAMES = new Set([
+    'lava', 'flowing_lava', 'fire', 'cactus', 'magma', 'water', 'flowing_water', 'web'
+]);
+
+function isSafePassableBlock(block) {
+    if (!block) return false;
+    const nm = String(block.name || '').toLowerCase();
+    if (HAZARD_BLOCK_NAMES.has(nm)) return false;
+    return block.boundingBox === 'empty';
+}
+
+function isSafeFloorBlock(block) {
+    if (!block) return false;
+    const nm = String(block.name || '').toLowerCase();
+    if (HAZARD_BLOCK_NAMES.has(nm)) return false;
+    return block.boundingBox === 'block';
+}
+
+// Quét 4 hướng chính từ vị trí hiện tại để tìm hành lang trống thoáng dài nhất (vd: hành lang rương)
+function findBestOpenCorridorDirection(blockAtFn, baseX, baseY, baseZ, currentYawRad = 0, preferredDir = null, maxScanDist = 24) {
+    if (typeof blockAtFn !== 'function') return null;
+
+    const measureDir = (dir) => {
+        let open = 0;
+        for (let d = 1; d <= maxScanDist; d++) {
+            const x = baseX + dir.dx * d;
+            const z = baseZ + dir.dz * d;
+            const floor = blockAtFn(x, baseY - 1, z);
+            const feet = blockAtFn(x, baseY, z);
+            const head = blockAtFn(x, baseY + 1, z);
+            if (!isSafeFloorBlock(floor) || !isSafePassableBlock(feet) || !isSafePassableBlock(head)) {
+                break;
+            }
+            open = d;
+        }
+        return open;
+    };
+
+    // Nếu đang đi sẵn theo 1 hướng mà phía trước vẫn còn thoáng (>= 2 ô) -> giữ nguyên hướng đó, không lắc đầu đổi hướng
+    if (preferredDir) {
+        const prefOpen = measureDir(preferredDir);
+        if (prefOpen >= 2) {
+            return { ...preferredDir, openDist: prefOpen };
+        }
+    }
+
+    let best = null;
+    let bestOpen = 0;
+    let bestAngleDiff = Infinity;
+
+    for (const dir of CARDINAL_DIRS) {
+        const open = measureDir(dir);
+        if (open <= 0) continue;
+        const angleDiff = Math.abs(shortestAngleDeltaRad(currentYawRad, dir.yawRad));
+        if (open > bestOpen || (open === bestOpen && angleDiff < bestAngleDiff)) {
+            best = dir;
+            bestOpen = open;
+            bestAngleDiff = angleDiff;
+        }
+    }
+
+    if (!best) return null;
+    return { ...best, openDist: bestOpen };
+}
+
 let botInstance = null;
 
 process.on('unhandledRejection', (reason) => {
@@ -230,6 +357,8 @@ class BotInstance {
         this.lock_yaw = settings.lock_yaw !== undefined ? settings.lock_yaw : 0;
 
         this._pitch_yaw_lock_timer = null;
+        this._smooth_looking = false;
+        this._look_token = 0;
 
         this._goto_in_progress = false;
         this._goto_ideal_pos = null;
@@ -255,6 +384,14 @@ class BotInstance {
         this._eating_in_progress = false;
         this._eat_retry_after = 0;
         this._no_meat_logged_at = 0;
+
+        this.auto_walk_enabled = Boolean(settings.auto_walk_enabled);
+        this._auto_walk_active = false;
+        this._auto_walk_token = 0;
+        this._auto_walk_dir = null;
+        this._auto_walk_corridor_anchor = null;
+        this._auto_walk_reorient_after = 0;
+        this._auto_walk_timer = null;
 
         this.is_dead = false;
         this._allow_manual_respawn = false;
@@ -504,6 +641,8 @@ class BotInstance {
     }
 
     stopPitchYawLockLoop() {
+        this._look_token++;
+        this._smooth_looking = false;
         if (this._pitch_yaw_lock_timer) {
             clearInterval(this._pitch_yaw_lock_timer);
             this._pitch_yaw_lock_timer = null;
@@ -610,6 +749,7 @@ class BotInstance {
             this._clearJoinRetryTimers();
             this._cancelAutoCommand();
             this._stopAutoEatLoop();
+            this.stopAutoWalkLoop();
             this._had_positive_health_in_server = false;
             this._joinDeadlineStartedAt = null;
             this.joined_server = false;
@@ -652,6 +792,7 @@ class BotInstance {
         this._clearJoinRetryTimers();
         this._cancelAutoCommand();
         this._stopAutoEatLoop();
+        this.stopAutoWalkLoop();
         this._server_full_waiting = false;
         this._server_full_mode = false;
         this._compass_attempted = false;
@@ -769,6 +910,7 @@ class BotInstance {
                 low_hp_stop_enabled: this.low_hp_stop_enabled,
                 low_hp_threshold: this.low_hp_threshold,
                 auto_eat_meat: this.auto_eat_meat,
+                auto_walk_enabled: this.auto_walk_enabled,
                 reconnect_base_delay: this._reconnectBaseDelay,
                 reconnect_max_delay: this._reconnectMaxDelay,
                 reconnect_backoff_factor: this._reconnectBackoffFactor,
@@ -1120,6 +1262,7 @@ class BotInstance {
         this._clearJoinRetryTimers();
         this._cancelAutoCommand();
         this._stopAutoEatLoop();
+        this.stopAutoWalkLoop();
 
         const botRef = this.bot;
         this.bot = null;
@@ -1162,6 +1305,7 @@ class BotInstance {
         this.is_dead = true;
         this._cancelAutoCommand();
         this._stopAutoEatLoop();
+        this.stopAutoWalkLoop();
         this.stopPitchYawLockLoop();
         try {
             if (this.bot) {
@@ -1202,6 +1346,9 @@ class BotInstance {
             if (this.joined_server && this.auto_cmd_enabled) {
                 this.startAutoCommandSequence('sau khi hồi sinh').catch(() => {});
             }
+            if (this.joined_server && this.auto_walk_enabled) {
+                this.startAutoWalkLoop('sau khi hồi sinh');
+            }
         }
 
         this.sendVitals();
@@ -1215,10 +1362,8 @@ class BotInstance {
     _needsToEat() {
         if (!this.bot || !this.running || !this.joined_server || this.is_dead || this._emergency_stopping) return false;
         const food = typeof this.bot.food === 'number' && Number.isFinite(this.bot.food) ? this.bot.food : 20;
-        const hp = typeof this.bot.health === 'number' && Number.isFinite(this.bot.health) ? this.bot.health : 20;
-        if (food >= 20) return false;
-        // Thiếu máu thì ăn ngay khi food < 20 để hồi máu nhanh; đầy máu thì ăn khi food <= 16
-        return (hp < 20 && food < 20) || food <= 16;
+        // Ăn ngay lập tức ngay khi thanh thịt tụt xuống dưới 20 (kể cả mới tụt 0.5 đùi) để luôn giữ đầy 20/20
+        return food < 20;
     }
 
     startAutoEatLoop() {
@@ -1236,7 +1381,7 @@ class BotInstance {
             if (this._needsToEat()) {
                 this.runAutoEatCycle().catch(() => {});
             }
-        }, 1000);
+        }, 400);
 
         if (this._needsToEat()) {
             this.runAutoEatCycle().catch(() => {});
@@ -1355,7 +1500,7 @@ class BotInstance {
             } catch (e) {}
             if (!/food is full/i.test(msg)) {
                 this.log(`⚠️ [Auto Ăn] Không ăn được: ${msg}`, '#f5c842');
-                this._eat_retry_after = Date.now() + 1500;
+                this._eat_retry_after = Date.now() + 600;
             }
         } finally {
             this._eating_in_progress = false;
@@ -1437,6 +1582,9 @@ class BotInstance {
         const autoEatTouched = settings.auto_eat_meat !== undefined;
         if (settings.auto_eat_meat !== undefined) this.auto_eat_meat = Boolean(settings.auto_eat_meat);
 
+        const autoWalkTouched = settings.auto_walk_enabled !== undefined;
+        if (settings.auto_walk_enabled !== undefined) this.auto_walk_enabled = Boolean(settings.auto_walk_enabled);
+
         if (settings.reconnect_base_delay !== undefined) this._reconnectBaseDelay = settings.reconnect_base_delay;
         if (settings.reconnect_max_delay !== undefined) this._reconnectMaxDelay = settings.reconnect_max_delay;
         if (settings.reconnect_backoff_factor !== undefined) this._reconnectBackoffFactor = settings.reconnect_backoff_factor;
@@ -1469,6 +1617,16 @@ class BotInstance {
             }
         }
 
+        if (autoWalkTouched) {
+            if (this.auto_walk_enabled) {
+                if (this.running && this.joined_server && !this.is_dead && !this._emergency_stopping) {
+                    this.startAutoWalkLoop('bật từ UI');
+                }
+            } else {
+                this.stopAutoWalkLoop();
+            }
+        }
+
         this.log(`⚙️ Cập nhật settings`, '#4a9eff');
 
         this.sendSettingsAck();
@@ -1478,25 +1636,238 @@ class BotInstance {
         }
     }
 
+    async smoothLook(targetYawRad, targetPitchRad, opts = {}) {
+        if (!this.bot || !this.running || !this.bot.entity || this.is_dead || this._emergency_stopping) return;
+        if (!this.bot._client || !this.bot._client.socket || this.bot._client.socket.destroyed) return;
+
+        const maxStepRad = opts.maxStepRad || 0.16;
+        const stepDelayMs = opts.stepDelayMs || 28;
+        const myToken = ++this._look_token;
+        const myEpoch = this._conn_epoch;
+
+        const steps = computeSmoothLookSteps(
+            this.bot.entity.yaw,
+            this.bot.entity.pitch,
+            targetYawRad,
+            targetPitchRad,
+            maxStepRad
+        );
+        if (steps.length === 0) return;
+
+        this._smooth_looking = true;
+        try {
+            for (const step of steps) {
+                if (this._look_token !== myToken || this._conn_epoch !== myEpoch) return;
+                if (!this.bot || !this.running || !this.bot.entity || this.is_dead || this._emergency_stopping) return;
+                try {
+                    this.bot.look(step.yaw, step.pitch, true);
+                } catch (e) {
+                    return;
+                }
+                await this.sleep(stepDelayMs);
+            }
+        } finally {
+            if (this._look_token === myToken) {
+                this._smooth_looking = false;
+            }
+        }
+    }
+
     applyLockedLook() {
         if (!this.bot || !this.running || !this.lock_pitch_yaw || this.is_dead || this._emergency_stopping) return;
+        if (this._chest_busy || this._smooth_looking) return;
+        // Khi Auto Đi hành lang thoáng đang chạy -> không giật đầu ngược về rương
+        if (this.auto_walk_enabled && this._auto_walk_active) return;
         if (!this.bot.entity || !this.joined_server) return;
         if (!this.bot._client || !this.bot._client.socket || this.bot._client.socket.destroyed) return;
         try {
-            const yawRad = (this.lock_yaw || 0) * Math.PI / 180;
-            const pitchRad = (this.lock_pitch || 0) * Math.PI / 180;
-            this.bot.look(yawRad, pitchRad, true);
+            const yawRad = normalizeAngleRad((this.lock_yaw || 0) * Math.PI / 180);
+            const pitchRad = clampPitchRad((this.lock_pitch || 0) * Math.PI / 180);
+            const dyaw = shortestAngleDeltaRad(this.bot.entity.yaw || 0, yawRad);
+            const dpitch = pitchRad - (this.bot.entity.pitch || 0);
+            const totalErr = Math.hypot(dyaw, dpitch);
+
+            if (totalErr < 0.015) return;
+            if (totalErr >= 0.12) {
+                this.smoothLook(yawRad, pitchRad).catch(() => {});
+            } else {
+                this.bot.look(yawRad, pitchRad, true);
+            }
         } catch (e) {}
     }
 
     startPitchYawLockLoop() {
         this.stopPitchYawLockLoop();
         if (!this.lock_pitch_yaw) return;
-        this.log(`🔒 Đã khoá góc nhìn: Pitch=${this.lock_pitch}, Yaw=${this.lock_yaw}`, '#4a9eff');
+        this.log(`🔒 Đã khoá góc nhìn (mượt): Pitch=${this.lock_pitch}, Yaw=${this.lock_yaw}`, '#4a9eff');
         this.applyLockedLook();
         this._pitch_yaw_lock_timer = setInterval(() => {
             this.applyLockedLook();
         }, 250);
+    }
+
+    // ===== Auto Walk: Tự tìm hành lang trống thoáng & đi êm như người (KHÔNG sprint/jump -> KHÔNG tụt thanh thịt) =====
+    _releaseWalkControls() {
+        if (!this.bot) return;
+        try {
+            this.bot.setControlState('forward', false);
+            this.bot.setControlState('back', false);
+            this.bot.setControlState('left', false);
+            this.bot.setControlState('right', false);
+            this.bot.setControlState('sprint', false);
+            this.bot.setControlState('jump', false);
+        } catch (e) {}
+    }
+
+    onBotForcedMove() {
+        // Server vừa dịch chuyển bot (vd: sau /home về mặt úp vào rương như Ảnh 2)
+        // -> nhả phím ngay, đợi 180ms rồi quét lại hướng thoáng và quay mượt 1 lần
+        if (!this._auto_walk_active) return;
+        this._releaseWalkControls();
+        this._auto_walk_dir = null;
+        this._auto_walk_corridor_anchor = null;
+        this._auto_walk_reorient_after = Date.now() + 180;
+    }
+
+    stopAutoWalkLoop() {
+        this._auto_walk_active = false;
+        this._auto_walk_token++;
+        this._auto_walk_dir = null;
+        this._auto_walk_corridor_anchor = null;
+        if (this._auto_walk_timer) {
+            clearInterval(this._auto_walk_timer);
+            this._auto_walk_timer = null;
+        }
+        this._releaseWalkControls();
+    }
+
+    startAutoWalkLoop(reason = '') {
+        this.stopAutoWalkLoop();
+        if (!this.auto_walk_enabled || !this.running || !this.joined_server || !this.bot || this.is_dead || this._emergency_stopping) {
+            return;
+        }
+        this._auto_walk_active = true;
+        const myToken = ++this._auto_walk_token;
+        const myEpoch = this._conn_epoch;
+        this._auto_walk_reorient_after = Date.now() + 150;
+        let lastPos = null;
+        let stuckSince = 0;
+
+        this.log(`🚶 [Auto Đi]${reason ? ` (${reason})` : ''} Bắt đầu tự tìm hướng trống thoáng để đi êm (không sprint/nhảy, giữ đầy thanh thịt)`, '#2ecc71');
+
+        const blockAtCoord = (x, y, z) => {
+            try {
+                return this.bot ? this.bot.blockAt(new Vec3(x, y, z)) : null;
+            } catch (e) {
+                return null;
+            }
+        };
+
+        const tickWalk = () => {
+            if (this._auto_walk_token !== myToken || this._conn_epoch !== myEpoch) {
+                this.stopAutoWalkLoop();
+                return;
+            }
+            if (!this.auto_walk_enabled || !this.running || !this.joined_server || !this.bot || !this.bot.entity || this.is_dead || this._emergency_stopping) {
+                this._releaseWalkControls();
+                return;
+            }
+            if (this.findCompassSlot() !== -1) {
+                this._releaseWalkControls();
+                return;
+            }
+            // Tạm dừng bước khi đang ăn thịt / đang mở rương / đang xoay đầu mượt / đang goto thủ công
+            if (this._eating_in_progress || this._chest_busy || this.bot.currentWindow || this._goto_in_progress) {
+                this._releaseWalkControls();
+                stuckSince = 0;
+                return;
+            }
+            if (Date.now() < this._auto_walk_reorient_after) {
+                this._releaseWalkControls();
+                return;
+            }
+            if (this._smooth_looking) {
+                this._releaseWalkControls();
+                return;
+            }
+
+            const pos = this.bot.entity.position;
+            const bx = Math.floor(pos.x);
+            const by = Math.floor(pos.y);
+            const bz = Math.floor(pos.z);
+
+            // Kiểm tra bị kẹt vị trí khi đang đi thẳng (> 1.2s không dịch chuyển) -> đổi hướng thoáng khác
+            if (this._auto_walk_dir && lastPos) {
+                const moved = Math.hypot(pos.x - lastPos.x, pos.z - lastPos.z);
+                if (moved < 0.03) {
+                    if (!stuckSince) stuckSince = Date.now();
+                    if (Date.now() - stuckSince > 1200) {
+                        this._auto_walk_dir = null;
+                        this._auto_walk_corridor_anchor = null;
+                        stuckSince = 0;
+                    }
+                } else {
+                    stuckSince = 0;
+                }
+            }
+            lastPos = pos.clone();
+
+            const chosen = findBestOpenCorridorDirection(
+                blockAtCoord,
+                bx,
+                by,
+                bz,
+                this.bot.entity.yaw || 0,
+                this._auto_walk_dir,
+                24
+            );
+
+            if (!chosen) {
+                this._releaseWalkControls();
+                return;
+            }
+
+            const dirChanged = !this._auto_walk_dir ||
+                this._auto_walk_dir.dx !== chosen.dx ||
+                this._auto_walk_dir.dz !== chosen.dz;
+
+            if (dirChanged) {
+                this._auto_walk_dir = { name: chosen.name, dx: chosen.dx, dz: chosen.dz, yawRad: chosen.yawRad };
+                this._auto_walk_corridor_anchor = { x: bx + 0.5, z: bz + 0.5 };
+                stuckSince = 0;
+                this._releaseWalkControls();
+                this.log(`🚶 [Auto Đi] Chọn hướng trống thoáng ${chosen.name} (${chosen.openDist} ô phía trước)`, '#4a9eff');
+                // Quay mượt 1 lần sang hướng hành lang thoáng (pitch hơi nhìn xuống đường -0.05 rad cho tự nhiên)
+                this.smoothLook(chosen.yawRad, -0.05, { maxStepRad: 0.16, stepDelayMs: 26 }).catch(() => {});
+                return;
+            }
+
+            // Nếu đầu bị server/gì đó kéo lệch khỏi hướng hành lang -> xoay mượt lại (không giật)
+            const yawErr = Math.abs(shortestAngleDeltaRad(this.bot.entity.yaw || 0, chosen.yawRad));
+            if (yawErr > 0.18) {
+                this._releaseWalkControls();
+                this.smoothLook(chosen.yawRad, -0.05, { maxStepRad: 0.16, stepDelayMs: 26 }).catch(() => {});
+                return;
+            }
+
+            // Đi thẳng êm trên mặt phẳng: tuyệt đối tắt sprint & jump để exhaustion = 0 (không tụt thanh thịt)
+            this.bot.setControlState('sprint', false);
+            this.bot.setControlState('jump', false);
+            this.bot.setControlState('back', false);
+            this.bot.setControlState('forward', true);
+
+            // Căn nhẹ vào tâm hành lang 1 ô bằng strafe nhỏ (không xoay đầu)
+            const anchor = this._auto_walk_corridor_anchor || { x: bx + 0.5, z: bz + 0.5 };
+            const latDx = chosen.dx === 0 ? (anchor.x - pos.x) : 0;
+            const latDz = chosen.dz === 0 ? (anchor.z - pos.z) : 0;
+            const yaw = this.bot.entity.yaw || 0;
+            const strafe = -latDx * Math.cos(yaw) + latDz * Math.sin(yaw);
+            this.bot.setControlState('left', strafe > 0.14);
+            this.bot.setControlState('right', strafe < -0.14);
+        };
+
+        this._auto_walk_timer = setInterval(tickWalk, 100);
+        tickWalk();
     }
 
     resetGotoState() {
@@ -1570,11 +1941,43 @@ class BotInstance {
         return { face: candidates[0].face, cursor: new Vec3(lx, ly, lz) };
     }
 
+    _interactBlockWithoutHeadSnap(block, face, cursor) {
+        if (!this.bot || !this.bot._client || !block || !block.position) {
+            throw new Error('Bot hoặc block không hợp lệ');
+        }
+        // Gửi đúng gói tin block_place của Minecraft 1.12.2 (hand + cursorX/Y/Z f32)
+        // theo đúng tâm ngắm hiện tại (blockAtCursor) để không bị activateBlock ép lookAt giật đầu.
+        const clamp01 = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.5);
+        const dirNum = faceVectorToDirection(face);
+        const cx = cursor ? clamp01(cursor.x) : 0.5;
+        const cy = cursor ? clamp01(cursor.y) : 0.5;
+        const cz = cursor ? clamp01(cursor.z) : 0.5;
+        this.bot._client.write('block_place', {
+            location: block.position,
+            direction: dirNum,
+            hand: 0,
+            cursorX: cx,
+            cursorY: cy,
+            cursorZ: cz,
+        });
+        try {
+            if (typeof this.bot.swingArm === 'function') this.bot.swingArm();
+        } catch (e) {}
+    }
+
     async rightClickInteract() {
         const TAG = '🖱️ [CHUỘT PHẢI]';
-        if (!this.bot || !this.running) {
+        if (!this.bot || !this.running || this.is_dead || this._emergency_stopping) {
             this.log(`⚠️ ${TAG} Bot chưa sẵn sàng.`, '#f5c842');
             return;
+        }
+
+        // Không cắt ngang lúc bot đang ăn thịt để tránh tuột thanh thịt
+        if (this._eating_in_progress) {
+            const waitEnd = Date.now() + 2500;
+            while (this._eating_in_progress && Date.now() < waitEnd && this.running && !this.is_dead) {
+                await this.sleep(80);
+            }
         }
 
         const pos = this.bot.entity ? this.bot.entity.position : null;
@@ -1630,7 +2033,7 @@ class BotInstance {
                 });
 
                 const { face, cursor } = this._computeHitFaceAndCursor(block);
-                await this.bot.activateBlock(block, face, cursor);
+                this._interactBlockWithoutHeadSnap(block, face, cursor);
                 const chestWindow = await windowOpenPromise;
                 this.log(`✅ ${TAG} Đã mở rương thật tại (${block.position.x},${block.position.y},${block.position.z}).`, '#2ecc71');
 
@@ -1695,11 +2098,14 @@ class BotInstance {
                 }
             } finally {
                 this._chest_busy = false;
+                if (this.auto_eat_meat && this.running && this.joined_server && !this.is_dead && this._needsToEat()) {
+                    this.runAutoEatCycle().catch(() => {});
+                }
             }
         } else {
             try {
                 const { face: face2, cursor: cursor2 } = this._computeHitFaceAndCursor(block);
-                await this.bot.activateBlock(block, face2, cursor2);
+                this._interactBlockWithoutHeadSnap(block, face2, cursor2);
                 this.log(`✅ ${TAG} Đã bấm chuột phải vào ${block.displayName || block.name}.`, '#2ecc71');
             } catch (e) {
                 const msg = e && e.message ? e.message : String(e);
@@ -1780,6 +2186,8 @@ class BotInstance {
             const forward = -dx * Math.sin(yaw) - dz * Math.cos(yaw);
             const strafe  = -dx * Math.cos(yaw) + dz * Math.sin(yaw);
 
+            this.bot.setControlState('sprint', false);
+            this.bot.setControlState('jump', false);
             this.bot.setControlState('forward', forward > 0.02);
             this.bot.setControlState('back', forward < -0.02);
             this.bot.setControlState('left', strafe > 0.02);
@@ -1793,19 +2201,87 @@ class BotInstance {
             this.bot.setControlState('back', false);
             this.bot.setControlState('left', false);
             this.bot.setControlState('right', false);
+            this.bot.setControlState('sprint', false);
+            this.bot.setControlState('jump', false);
+        }
+    }
+
+    _canWalkFlatDirectly(startPos, targetX, targetY, targetZ) {
+        if (!this.bot || !startPos) return false;
+        const baseX = Math.floor(startPos.x);
+        const baseY = Math.floor(startPos.y);
+        const baseZ = Math.floor(startPos.z);
+        if (baseY !== targetY) return false;
+
+        const dist = Math.hypot(targetX - baseX, targetZ - baseZ);
+        if (dist <= 0 || dist > 8) return false;
+
+        const endX = targetX + 0.5;
+        const endZ = targetZ + 0.5;
+        const samples = Math.max(2, Math.ceil(dist / 0.35));
+        for (let i = 1; i <= samples; i++) {
+            const t = i / samples;
+            const sx = Math.floor(startPos.x + (endX - startPos.x) * t);
+            const sz = Math.floor(startPos.z + (endZ - startPos.z) * t);
+            const floor = this.bot.blockAt(new Vec3(sx, targetY - 1, sz));
+            const feet = this.bot.blockAt(new Vec3(sx, targetY, sz));
+            const head = this.bot.blockAt(new Vec3(sx, targetY + 1, sz));
+            if (!isSafeFloorBlock(floor) || !isSafePassableBlock(feet) || !isSafePassableBlock(head)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    async _walkFlatKeepingLook(targetX, targetZ, maxMs = 4500) {
+        if (!this.bot || !this.running || !this.bot.entity) return false;
+        const start = Date.now();
+        let lastCheckAt = start;
+        let lastCheckPos = this.bot.entity.position.clone();
+
+        try {
+            while (this.bot && this.running && !this.is_dead && !this._emergency_stopping && Date.now() - start < maxMs) {
+                if (!this.bot.entity) return false;
+                const pos = this.bot.entity.position;
+                const dx = targetX - pos.x;
+                const dz = targetZ - pos.z;
+                const dist = Math.hypot(dx, dz);
+
+                if (dist <= 0.06) return true;
+
+                // Không dịch chuyển sau 700ms (có mob/vật cản) -> trả false để fallback pathfinder
+                if (Date.now() - lastCheckAt >= 700) {
+                    const progress = Math.hypot(pos.x - lastCheckPos.x, pos.z - lastCheckPos.z);
+                    if (progress < 0.03) return false;
+                    lastCheckAt = Date.now();
+                    lastCheckPos = pos.clone();
+                }
+
+                const yaw = this.bot.entity.yaw || 0;
+                const forward = -dx * Math.sin(yaw) - dz * Math.cos(yaw);
+                const strafe = -dx * Math.cos(yaw) + dz * Math.sin(yaw);
+                const deadzone = dist > 0.2 ? 0.04 : 0.02;
+
+                this.bot.setControlState('sprint', false);
+                this.bot.setControlState('jump', false);
+                this.bot.setControlState('forward', forward > deadzone);
+                this.bot.setControlState('back', forward < -deadzone);
+                this.bot.setControlState('left', strafe > deadzone);
+                this.bot.setControlState('right', strafe < -deadzone);
+
+                await this.sleep(40);
+            }
+            return false;
+        } finally {
+            this._releaseWalkControls();
         }
     }
 
     async moveOneBlockBaritoneStyle() {
-        if (!this.bot || !this.running) return;
+        if (!this.bot || !this.running || this.is_dead || this._emergency_stopping) return;
 
         if (this._goto_in_progress) {
             this.log('⚠️ Đang có 1 lệnh #goto khác chạy dở, bỏ qua.', '#f5c842');
-            return;
-        }
-
-        if (!this.bot.pathfinder) {
-            this.log('❌ Pathfinder chưa sẵn sàng, không thể #goto.', '#ff4d6d');
             return;
         }
 
@@ -1819,9 +2295,7 @@ class BotInstance {
         }
 
         this._goto_in_progress = true;
-
-        const wasLocked = this.lock_pitch_yaw;
-        if (wasLocked) this.stopPitchYawLockLoop();
+        let disabledLockForPathfinder = false;
 
         try {
             const startPos = this.bot.entity.position;
@@ -1837,6 +2311,27 @@ class BotInstance {
             const centerZ = targetZ + 0.5;
 
             this._goto_ideal_pos = { x: centerX, y: targetY, z: centerZ };
+
+            // Đường phẳng không vật cản -> đi ngang/thẳng giữ nguyên góc nhìn (không gọi pathfinder làm giật đầu, không sprint/jump làm tụt thanh thịt)
+            if (this._canWalkFlatDirectly(startPos, targetX, targetY, targetZ)) {
+                this.log(`🧭 [SmoothWalk] Đi phẳng ~${DX} ~${DY} ~${DZ} -> (${targetX}, ${targetY}, ${targetZ}) giữ nguyên hướng nhìn`, '#4a9eff');
+                const flatOk = await this._walkFlatKeepingLook(centerX, centerZ);
+                if (flatOk && this.bot && this.bot.entity) {
+                    const after = this.bot.entity.position;
+                    this.log(`✅ [SmoothWalk] Đã tới đích êm: (${after.x.toFixed(2)}, ${after.y.toFixed(2)}, ${after.z.toFixed(2)})`, '#2ecc71');
+                    return;
+                }
+            }
+
+            if (!this.bot.pathfinder) {
+                this.log('❌ Pathfinder chưa sẵn sàng, không thể #goto.', '#ff4d6d');
+                return;
+            }
+
+            if (this.lock_pitch_yaw) {
+                disabledLockForPathfinder = true;
+                this.stopPitchYawLockLoop();
+            }
 
             this.log(`🧭 [Pathfinder] #goto ~${DX} ~${DY} ~${DZ} -> block đích (${targetX}, ${targetY}, ${targetZ})`, '#4a9eff');
 
@@ -1863,8 +2358,8 @@ class BotInstance {
                 }
             } catch (e) {}
 
-            if (wasLocked) {
-                if (this.running && this.joined_server) {
+            if (disabledLockForPathfinder) {
+                if (this.running && this.joined_server && !this.is_dead) {
                     this.startPitchYawLockLoop();
                 }
             }
@@ -2288,6 +2783,9 @@ class BotInstance {
         if (this.auto_eat_meat && !this.is_dead) {
             this.startAutoEatLoop();
         }
+        if (this.auto_walk_enabled && !this.is_dead) {
+            this.startAutoWalkLoop('vào server / reconnect');
+        }
         if (this.auto_cmd_enabled && !this.is_dead) {
             this.startAutoCommandSequence('vào server / reconnect').catch(() => {});
         }
@@ -2390,8 +2888,8 @@ class BotInstance {
                     const movements = new Movements(this.bot);
                     movements.canDig = false;
                     movements.allow1by1towers = false;
-                    movements.allowParkour = true;
-                    movements.allowSprinting = false
+                    movements.allowParkour = false;
+                    movements.allowSprinting = false;
                     this.bot.pathfinder.setMovements(movements);
                     this.log('✅ Pathfinder đã sẵn sàng', '#2ecc71');
                 } catch (e) {
@@ -2423,6 +2921,10 @@ class BotInstance {
                 this.onHealthUpdated();
             });
 
+            this.bot.on('forcedMove', () => {
+                this.onBotForcedMove();
+            });
+
             this.bot.on('death', () => {
                 if (this.checkLowHpEmergency()) return;
                 this._onBotDeath();
@@ -2440,6 +2942,9 @@ class BotInstance {
                         }
                         if (this.joined_server && this.auto_eat_meat) {
                             this.startAutoEatLoop();
+                        }
+                        if (this.joined_server && this.auto_walk_enabled) {
+                            this.startAutoWalkLoop('sau khi hồi sinh');
                         }
                         if (this.joined_server && this.auto_cmd_enabled) {
                             this.startAutoCommandSequence('sau khi hồi sinh').catch(() => {});
